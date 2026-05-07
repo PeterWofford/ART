@@ -226,6 +226,53 @@ async def test_local_backend_train_translates_loss_fn(tmp_path: Path) -> None:
     assert seen["dev_config"]["packed_sequence_length"] == 2048
 
 
+@pytest.mark.asyncio
+async def test_local_backend_persist_checkpoint_respects_upload_interval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = TrainableModel(
+        name="local-backend-persist-checkpoint",
+        project="pipeline-tests",
+        base_model="test-model",
+        base_path=str(tmp_path),
+    )
+    checkpoint_dir = tmp_path / "checkpoint"
+    checkpoint_dir.mkdir()
+    backend = LocalBackend(path=str(tmp_path))
+    calls: list[dict[str, Any]] = []
+
+    def fake_upload(**kwargs: Any) -> bool:
+        calls.append(kwargs)
+        return True
+
+    monkeypatch.setenv("UPLOAD_CHECKPOINTS_TO_WANDB", "true")
+    monkeypatch.setenv("UPLOAD_CHECKPOINTS_EVERY_STEPS", "2")
+    monkeypatch.setattr(
+        "art.local.backend.maybe_upload_checkpoint_to_wandb", fake_upload
+    )
+
+    skipped = await backend.persist_checkpoint(
+        model=model,
+        step=1,
+        checkpoint_path=str(checkpoint_dir),
+        wait=True,
+    )
+    uploaded = await backend.persist_checkpoint(
+        model=model,
+        step=2,
+        checkpoint_path=str(checkpoint_dir),
+        wait=True,
+    )
+
+    assert skipped is False
+    assert uploaded is True
+    assert len(calls) == 1
+    assert calls[0]["model"] is model
+    assert calls[0]["step"] == 2
+    assert calls[0]["checkpoint_path"] == str(checkpoint_dir)
+
+
 def _make_tokenized_result(
     trajectory: Trajectory,
     token_ids: list[int],

@@ -1,3 +1,16 @@
+"""Opt-in W&B artifact persistence for local LoRA checkpoints.
+
+Set UPLOAD_CHECKPOINTS_TO_WANDB=true to enable uploads. By default, every 20th
+checkpoint is uploaded as a `lora` artifact named after the ART model with
+aliases `step<N>` and `latest`.
+
+Useful overrides:
+- UPLOAD_CHECKPOINTS_EVERY_STEPS: upload interval; falls back to EVAL_EVERY.
+- UPLOAD_CHECKPOINTS_ARTIFACT_NAME: artifact collection name.
+- UPLOAD_CHECKPOINTS_WANDB_ENTITY: entity override when the run/model lacks one.
+- UPLOAD_CHECKPOINTS_STORAGE_REGION: optional W&B artifact storage region.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -15,6 +28,12 @@ _ALIAS_CACHE: dict[tuple[str, str, str], set[str]] = {}
 _IN_FLIGHT_ALIASES: set[tuple[str, str, str, str]] = set()
 _ALIAS_LOCK = threading.Lock()
 
+_UPLOAD_ENABLED_ENV = "UPLOAD_CHECKPOINTS_TO_WANDB"
+_UPLOAD_EVERY_STEPS_ENV = "UPLOAD_CHECKPOINTS_EVERY_STEPS"
+_UPLOAD_ARTIFACT_NAME_ENV = "UPLOAD_CHECKPOINTS_ARTIFACT_NAME"
+_UPLOAD_WANDB_ENTITY_ENV = "UPLOAD_CHECKPOINTS_WANDB_ENTITY"
+_UPLOAD_STORAGE_REGION_ENV = "UPLOAD_CHECKPOINTS_STORAGE_REGION"
+
 
 def _env_bool(name: str, default: bool = False) -> bool:
     value = os.environ.get(name)
@@ -23,28 +42,41 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_str(name: str) -> str | None:
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return None
+    return value.strip()
+
+
+def _positive_int_from_env(name: str, value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if parsed <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return parsed
+
+
 def checkpoint_upload_enabled() -> bool:
-    return _env_bool("UPLOAD_CHECKPOINTS_TO_WANDB", False)
+    return _env_bool(_UPLOAD_ENABLED_ENV, False)
 
 
 def checkpoint_upload_every_steps() -> int:
-    value = os.environ.get("UPLOAD_CHECKPOINTS_EVERY_STEPS")
-    if value is not None and value.strip():
-        parsed = int(value)
-        if parsed <= 0:
-            raise ValueError("UPLOAD_CHECKPOINTS_EVERY_STEPS must be positive")
-        return parsed
+    value = _env_str(_UPLOAD_EVERY_STEPS_ENV)
+    if value is not None:
+        return _positive_int_from_env(_UPLOAD_EVERY_STEPS_ENV, value)
 
-    fallback_eval_every = os.environ.get("EVAL_EVERY")
-    if fallback_eval_every is not None and fallback_eval_every.strip():
-        parsed = int(fallback_eval_every)
-        if parsed <= 0:
-            raise ValueError(
-                "EVAL_EVERY must be positive when used as checkpoint upload fallback"
-            )
-        return parsed
+    fallback_eval_every = _env_str("EVAL_EVERY")
+    if fallback_eval_every is not None:
+        return _positive_int_from_env("EVAL_EVERY", fallback_eval_every)
 
     return 20
+
+
+def checkpoint_upload_storage_region() -> str | None:
+    return _env_str(_UPLOAD_STORAGE_REGION_ENV)
 
 
 def should_upload_checkpoint_step(step: int) -> bool:
@@ -62,27 +94,28 @@ def _artifact_cache_key(
 
 def _get_existing_aliases(entity: str, project: str, artifact_name: str) -> set[str]:
     cache_key = _artifact_cache_key(entity, project, artifact_name)
-    cached = _ALIAS_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    with _ALIAS_LOCK:
+        cached = _ALIAS_CACHE.get(cache_key)
+        if cached is not None:
+            return set(cached)
 
     import wandb
 
     aliases: set[str] = set()
     try:
         api = wandb.Api()
-        collection = api.artifact_collection(
+        for version in api.artifact_versions(
             type_name="lora",
             name=f"{entity}/{project}/{artifact_name}",
-        )
-        versions = getattr(collection, "versions")
-        for version in versions():
+        ):
             aliases.update(version.aliases)
     except wandb.errors.CommError:
         pass
 
-    _ALIAS_CACHE[cache_key] = aliases
-    return aliases
+    with _ALIAS_LOCK:
+        cached = _ALIAS_CACHE.setdefault(cache_key, set())
+        cached.update(aliases)
+        return set(cached)
 
 
 def _mark_aliases_uploaded(
@@ -92,6 +125,36 @@ def _mark_aliases_uploaded(
     with _ALIAS_LOCK:
         cached = _ALIAS_CACHE.setdefault(cache_key, set())
         cached.update(aliases)
+
+
+def _reserve_upload_alias(
+    entity: str,
+    project: str,
+    artifact_name: str,
+    alias: str,
+    existing_aliases: set[str],
+) -> bool:
+    cache_key = _artifact_cache_key(entity, project, artifact_name)
+    pending_key = (*cache_key, alias)
+    with _ALIAS_LOCK:
+        cached_aliases = _ALIAS_CACHE.setdefault(cache_key, set())
+        cached_aliases.update(existing_aliases)
+        if alias in cached_aliases or pending_key in _IN_FLIGHT_ALIASES:
+            return False
+        _IN_FLIGHT_ALIASES.add(pending_key)
+        return True
+
+
+def _release_upload_alias(
+    entity: str,
+    project: str,
+    artifact_name: str,
+    alias: str,
+) -> None:
+    cache_key = _artifact_cache_key(entity, project, artifact_name)
+    pending_key = (*cache_key, alias)
+    with _ALIAS_LOCK:
+        _IN_FLIGHT_ALIASES.discard(pending_key)
 
 
 def maybe_upload_checkpoint_to_wandb(
@@ -106,7 +169,7 @@ def maybe_upload_checkpoint_to_wandb(
         return False
     if not force and not should_upload_checkpoint_step(step):
         return False
-    if "WANDB_API_KEY" not in os.environ:
+    if not _env_str("WANDB_API_KEY"):
         logger.warning(
             "Checkpoint upload requested for %s step %s but WANDB_API_KEY is missing; skipping.",
             model.name,
@@ -136,7 +199,7 @@ def maybe_upload_checkpoint_to_wandb(
         return False
 
     entity = (
-        os.environ.get("UPLOAD_CHECKPOINTS_WANDB_ENTITY")
+        _env_str(_UPLOAD_WANDB_ENTITY_ENV)
         or getattr(wandb_run, "entity", None)
         or model.entity
     )
@@ -146,32 +209,25 @@ def maybe_upload_checkpoint_to_wandb(
     if not entity:
         raise ValueError("Unable to resolve W&B entity for checkpoint upload")
 
-    artifact_name = os.environ.get("UPLOAD_CHECKPOINTS_ARTIFACT_NAME", model.name)
+    artifact_name = _env_str(_UPLOAD_ARTIFACT_NAME_ENV) or model.name
     alias = f"step{step}"
     existing_aliases = _get_existing_aliases(entity, model.project, artifact_name)
-    cache_key = _artifact_cache_key(entity, model.project, artifact_name)
-    pending_key = (*cache_key, alias)
-    with _ALIAS_LOCK:
-        cached_aliases = _ALIAS_CACHE.setdefault(cache_key, set())
-        if (
-            alias in existing_aliases
-            or alias in cached_aliases
-            or pending_key in _IN_FLIGHT_ALIASES
-        ):
-            if verbose:
-                print(
-                    "Checkpoint artifact already exists or is in-flight for "
-                    f"{artifact_name}:{alias}; skipping upload."
-                )
-            return False
-        _IN_FLIGHT_ALIASES.add(pending_key)
+    if not _reserve_upload_alias(
+        entity, model.project, artifact_name, alias, existing_aliases
+    ):
+        if verbose:
+            print(
+                "Checkpoint artifact already exists or is in-flight for "
+                f"{artifact_name}:{alias}; skipping upload."
+            )
+        return False
 
     metadata: dict[str, object] = {"wandb.base_model": model.base_model}
     artifact = wandb.Artifact(
         artifact_name,
         type="lora",
         metadata=metadata,
-        storage_region="coreweave-us",
+        storage_region=checkpoint_upload_storage_region(),
     )
     artifact.add_dir(str(checkpoint_dir))
     aliases = [alias, "latest"]
@@ -192,8 +248,7 @@ def maybe_upload_checkpoint_to_wandb(
                 raise
         upload_succeeded = True
     finally:
-        with _ALIAS_LOCK:
-            _IN_FLIGHT_ALIASES.discard(pending_key)
+        _release_upload_alias(entity, model.project, artifact_name, alias)
 
     if upload_succeeded:
         _mark_aliases_uploaded(entity, model.project, artifact_name, aliases)

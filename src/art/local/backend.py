@@ -42,6 +42,7 @@ from art.utils.s3 import (
 from art.utils.wandb_checkpoints import (
     checkpoint_upload_enabled,
     maybe_upload_checkpoint_to_wandb,
+    should_upload_checkpoint_step,
 )
 from mp_actors import close_proxy, move_to_child_process
 
@@ -277,6 +278,8 @@ class LocalBackend(Backend):
         verbose: bool = False,
     ) -> bool:
         if not checkpoint_upload_enabled():
+            return False
+        if not force and not should_upload_checkpoint_step(step):
             return False
         if checkpoint_path is None:
             checkpoint_path = get_step_checkpoint_dir(
