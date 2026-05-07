@@ -79,7 +79,7 @@ class PipelineTrainer(Generic[ScenarioT, ConfigT]):
         normalize_advantages: bool = True,
         adam_params: object | None = None,
         packed_sequence_length: int | None = None,
-        use_shared_prefix_packing: bool = True,
+        use_shared_prefix_packing: bool | None = None,
         max_steps: int | None = None,
         # Discard handling
         discard_queue_multiplier: int = 100,
@@ -466,8 +466,10 @@ class PipelineTrainer(Generic[ScenarioT, ConfigT]):
                 }
                 if self.packed_sequence_length is not None:
                     train_kwargs["packed_sequence_length"] = self.packed_sequence_length
-                if not self.use_shared_prefix_packing:
-                    train_kwargs["use_shared_prefix_packing"] = False
+                if self.use_shared_prefix_packing is not None:
+                    train_kwargs["use_shared_prefix_packing"] = (
+                        self.use_shared_prefix_packing
+                    )
                 result = await self.backend.train(
                     self.model,
                     batch,

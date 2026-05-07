@@ -17,6 +17,8 @@ _AUTO_GPU_HOURLY_PRICING_USD = {
     "H200": 3.0,
 }
 
+_QWEN3_5_MODEL_MARKERS = ("qwen3.5", "qwen3_5")
+
 import aiohttp
 import numpy as np
 import polars as pl
@@ -76,6 +78,22 @@ from .checkpoints import (
     delete_checkpoints,
 )
 from .service import ModelService
+
+
+def _is_qwen3_5_model(base_model: str) -> bool:
+    normalized = base_model.lower()
+    return any(marker in normalized for marker in _QWEN3_5_MODEL_MARKERS)
+
+
+def _resolve_shared_prefix_packing_default(
+    model: AnyTrainableModel,
+    use_shared_prefix_packing: bool | None,
+) -> bool:
+    if use_shared_prefix_packing is not None:
+        return use_shared_prefix_packing
+    # Qwen3.5 currently has backend issues with arbitrary packed-sequence
+    # attention masks, so default to the safer non-shared-prefix path.
+    return not _is_qwen3_5_model(model.base_model)
 
 
 class LocalBackend(Backend):
@@ -746,7 +764,7 @@ class LocalBackend(Backend):
         scale_learning_rate_by_reward_std_dev: bool = False,
         logprob_calculation_chunk_size: int = 1024,
         packed_sequence_length: int | None = None,
-        use_shared_prefix_packing: bool = True,
+        use_shared_prefix_packing: bool | None = None,
         num_trajectories_learning_rate_multiplier_power: float = 0.0,
         # Checkpoint behavior
         save_checkpoint: bool = True,
@@ -807,8 +825,10 @@ class LocalBackend(Backend):
                 When unset, Unsloth keeps the current max-length-rounded-to-2048
                 behavior. Required for Megatron.
             use_shared_prefix_packing: Whether to pack GRPO groups by dropping a
-                shared prompt prefix. Disable for model/backend combinations that
-                cannot respect arbitrary packed-sequence attention masks.
+                shared prompt prefix. None uses the model-safe default, which
+                currently disables shared-prefix packing for Qwen3.5 models.
+                Set explicitly for model/backend combinations that can or cannot
+                respect arbitrary packed-sequence attention masks.
             num_trajectories_learning_rate_multiplier_power: Power for learning
                 rate multiplier based on number of trajectories.
             save_checkpoint: Whether to save a checkpoint after training.
@@ -873,7 +893,10 @@ class LocalBackend(Backend):
             scale_learning_rate_by_reward_std_dev=scale_learning_rate_by_reward_std_dev,
             logprob_calculation_chunk_size=logprob_calculation_chunk_size,
             packed_sequence_length=packed_sequence_length,
-            use_shared_prefix_packing=use_shared_prefix_packing,
+            use_shared_prefix_packing=_resolve_shared_prefix_packing_default(
+                model,
+                use_shared_prefix_packing,
+            ),
             num_trajectories_learning_rate_multiplier_power=num_trajectories_learning_rate_multiplier_power,
             kl_ref_adapter_path=resolved_kl_ref_adapter_path,
         )
@@ -957,7 +980,10 @@ class LocalBackend(Backend):
             logprob_calculation_chunk_size=dev_config.get(
                 "logprob_calculation_chunk_size", 1024
             ),
-            use_shared_prefix_packing=dev_config.get("use_shared_prefix_packing", True),
+            use_shared_prefix_packing=dev_config.get(
+                "use_shared_prefix_packing",
+                _resolve_shared_prefix_packing_default(model, None),
+            ),
         )
         if packed_tensors is None:
             print(
