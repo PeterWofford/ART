@@ -121,60 +121,6 @@ async def test_pipeline_trainer_forwards_packed_sequence_length_when_set(
 
 
 @pytest.mark.asyncio
-async def test_pipeline_trainer_forwards_shared_prefix_packing_when_disabled(
-    tmp_path: Path,
-) -> None:
-    model = TrainableModel(
-        name="pipeline-shared-prefix-packing",
-        project="pipeline-tests",
-        base_model="test-model",
-        base_path=str(tmp_path),
-    )
-    backend = MagicMock()
-    backend.train = AsyncMock(return_value=SimpleNamespace(step=1, metrics={}))
-
-    trainer = _make_trainer(
-        model=model,
-        backend=backend,
-        use_shared_prefix_packing=False,
-    )
-    trainer._output_queue = asyncio.Queue()
-    await trainer._output_queue.put(_make_group([0.0, 1.0]))
-    await trainer._output_queue.put(None)
-
-    await trainer._training_stage()
-
-    assert backend.train.await_args.kwargs["use_shared_prefix_packing"] is False
-
-
-@pytest.mark.asyncio
-async def test_pipeline_trainer_forwards_shared_prefix_packing_when_enabled_explicitly(
-    tmp_path: Path,
-) -> None:
-    model = TrainableModel(
-        name="pipeline-shared-prefix-packing-enabled",
-        project="pipeline-tests",
-        base_model="Qwen/Qwen3.5-35B-A3B",
-        base_path=str(tmp_path),
-    )
-    backend = MagicMock()
-    backend.train = AsyncMock(return_value=SimpleNamespace(step=1, metrics={}))
-
-    trainer = _make_trainer(
-        model=model,
-        backend=backend,
-        use_shared_prefix_packing=True,
-    )
-    trainer._output_queue = asyncio.Queue()
-    await trainer._output_queue.put(_make_group([0.0, 1.0]))
-    await trainer._output_queue.put(None)
-
-    await trainer._training_stage()
-
-    assert backend.train.await_args.kwargs["use_shared_prefix_packing"] is True
-
-
-@pytest.mark.asyncio
 async def test_pipeline_trainer_uses_same_train_kwargs_for_local_backend(
     tmp_path: Path,
 ) -> None:
@@ -251,56 +197,6 @@ async def test_local_backend_train_translates_loss_fn(tmp_path: Path) -> None:
     assert seen["config"].learning_rate == 5e-6
     assert seen["dev_config"]["ppo"] is True
     assert seen["dev_config"]["packed_sequence_length"] == 2048
-
-
-@pytest.mark.parametrize(
-    ("base_model", "train_kwargs", "expected_use_shared_prefix_packing"),
-    [
-        ("Qwen/Qwen3.5-35B-A3B", {}, False),
-        ("Qwen/Qwen3.5-35B-A3B", {"use_shared_prefix_packing": True}, True),
-        ("Qwen/Qwen3-30B-A3B-Instruct-2507", {}, True),
-    ],
-)
-@pytest.mark.asyncio
-async def test_local_backend_train_uses_model_safe_shared_prefix_packing_default(
-    tmp_path: Path,
-    base_model: str,
-    train_kwargs: dict[str, Any],
-    expected_use_shared_prefix_packing: bool,
-) -> None:
-    model = TrainableModel(
-        name="local-backend-shared-prefix-default",
-        project="pipeline-tests",
-        base_model=base_model,
-        base_path=str(tmp_path),
-    )
-    backend = LocalBackend(path=str(tmp_path))
-    seen: dict[str, Any] = {}
-
-    async def fake_train_model(
-        _model: TrainableModel,
-        _groups: list[TrajectoryGroup],
-        _config: Any,
-        dev_config: dict[str, Any],
-        _verbose: bool = False,
-    ):
-        seen["dev_config"] = dev_config
-        yield {}
-
-    backend._train_model = fake_train_model  # type: ignore[method-assign]
-    backend._get_step = AsyncMock(return_value=1)  # type: ignore[method-assign]
-    with patch.object(model, "_get_wandb_run", return_value=None):
-        await backend.train(
-            model,
-            [_make_group([1.0])],
-            save_checkpoint=False,
-            **train_kwargs,
-        )
-
-    assert (
-        seen["dev_config"]["use_shared_prefix_packing"]
-        is expected_use_shared_prefix_packing
-    )
 
 
 @pytest.mark.asyncio
@@ -429,7 +325,6 @@ def test_local_backend_get_packed_tensors_warns_and_drops_overlong_results(
             plot_tensors=False,
             packed_sequence_length=4,
             logprob_calculation_chunk_size=2,
-            use_shared_prefix_packing=False,
         )
 
     assert packed_tensors is not None

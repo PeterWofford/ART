@@ -6,7 +6,6 @@ import json
 import math
 import random
 from typing import Any, Generator, cast
-import warnings
 
 from openai.types.chat.chat_completion import Choice
 from PIL import Image
@@ -41,7 +40,7 @@ def _normalize_tools_for_chat_template(tools: Any) -> list[ChatTemplateTool] | N
 def _normalize_tool_call_arguments_for_chat_template(
     tokenizer: PreTrainedTokenizerBase,
     messages: list[dict[str, Any]],
-) -> list[dict[str, Any]] | None:
+) -> list[dict[str, Any]]:
     chat_template = tokenizer.chat_template
     assert isinstance(chat_template, str)
     if "tool_call.arguments|items" not in chat_template:
@@ -62,26 +61,8 @@ def _normalize_tool_call_arguments_for_chat_template(
             assert isinstance(function, dict)
             arguments_json = function["arguments"]
             assert isinstance(arguments_json, str)
-            try:
-                arguments = json.loads(arguments_json)
-            except json.JSONDecodeError as exc:
-                # Model can emit malformed JSON (e.g., rollout hit max_tokens
-                # mid-arguments). The chat template requires a mapping, so
-                # there's no safe way to render this trajectory — drop it.
-                warnings.warn(
-                    "Dropping trajectory: tool_call arguments are not valid JSON "
-                    f"({exc}). Raw (truncated to 80 chars): {arguments_json[:80]!r}",
-                    stacklevel=2,
-                )
-                return None
-            if not isinstance(arguments, dict):
-                warnings.warn(
-                    "Dropping trajectory: tool_call arguments JSON must decode to "
-                    f"an object, got {type(arguments).__name__}. Raw (truncated): "
-                    f"{arguments_json[:80]!r}",
-                    stacklevel=2,
-                )
-                return None
+            arguments = json.loads(arguments_json)
+            assert isinstance(arguments, dict)
             normalized_tool_calls.append(
                 {**tool_call, "function": {**function, "arguments": arguments}}
             )
@@ -190,7 +171,6 @@ def tokenize_trajectory_groups(
     shuffle_group_trajectories: bool = True,
     drop_zero_advantage_trajectories: bool = True,
     image_processor: BaseImageProcessor | None = None,
-    use_shared_prefix_packing: bool = True,
 ) -> Generator["TokenizedResult", None, None]:
     for group in trajectory_groups:
         if not group:
@@ -234,32 +214,29 @@ def tokenize_trajectory_groups(
             results.extend(trajectory_results)
         # Choose a random prompt id
         prompt_id = random.randint(-(2**63), 2**63 - 1)
-        if use_shared_prefix_packing:
-            # Find the longest shared prefix.
-            # TODO: Potentially support multiple prompts per group
-            # Initial thought is to sort the results by token_ids and then
-            # successively group prompts with the same prefix.
-            prompt_length = len(
-                list(
-                    takewhile(
-                        lambda x: len(set(x)) == 1,
-                        zip(*(r.token_ids for r in results)),
-                    )
+        # Find the longest shared prefix
+        # TODO: Potentially support multiple prompts per group
+        # Initial thought is to sort the results by token_ids and then
+        # successively group prompts with the same prefix.
+        prompt_length = len(
+            list(
+                takewhile(
+                    lambda x: len(set(x)) == 1,
+                    zip(*(r.token_ids for r in results)),
                 )
             )
-            first_non_nan_index = min(
-                (
-                    next(
-                        (i for i, lp in enumerate(r.logprobs) if not math.isnan(lp)),
-                        len(r.logprobs),
-                    )
-                    for r in results
-                ),
-                default=0,
-            )
-            prompt_length = max(min(prompt_length, first_non_nan_index) - 1, 0)
-        else:
-            prompt_length = 0
+        )
+        first_non_nan_index = min(
+            (
+                next(
+                    (i for i, lp in enumerate(r.logprobs) if not math.isnan(lp)),
+                    len(r.logprobs),
+                )
+                for r in results
+            ),
+            default=0,
+        )
+        prompt_length = max(min(prompt_length, first_non_nan_index) - 1, 0)
         # Set the prompt id and length
         for result in results:
             result.prompt_id = prompt_id
@@ -299,13 +276,8 @@ def tokenize_trajectory(
     messages_and_choices = history.messages_and_choices[: last_assistant_index + 1]
     messages = cast(list[dict[str, Any]], get_messages(messages_and_choices))
     # Qwen3.5's chat template uses `tool_call.arguments|items`, so it needs a
-    # mapping here instead of the OpenAI JSON string. Returns None when the
-    # model emitted unparseable tool_call arguments — drop the trajectory so
-    # one bad rollout doesn't crash the whole training run.
-    normalized = _normalize_tool_call_arguments_for_chat_template(tokenizer, messages)
-    if normalized is None:
-        return None
-    messages = normalized
+    # mapping here instead of the OpenAI JSON string.
+    messages = _normalize_tool_call_arguments_for_chat_template(tokenizer, messages)
     tools = _normalize_tools_for_chat_template(history.tools)
     chat = cast(
         str,
