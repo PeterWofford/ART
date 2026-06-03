@@ -22,7 +22,7 @@ from art.pipeline_trainer import (
 )
 from art.pipeline_trainer.trainer import PipelineTrainer
 from art.preprocessing.tokenize import TokenizedResult
-from art.utils.output_dirs import get_model_dir
+from art.utils.output_dirs import get_model_dir, get_step_checkpoint_dir
 
 
 def _make_group(rewards: list[float]) -> TrajectoryGroup:
@@ -240,6 +240,49 @@ async def test_local_backend_train_maps_normalize_advantages_to_scale_rewards(
         )
 
     assert seen["dev_config"]["scale_rewards"] is False
+
+
+@pytest.mark.asyncio
+async def test_local_backend_train_persists_existing_checkpoint(
+    tmp_path: Path,
+) -> None:
+    model = TrainableModel(
+        name="local-backend-wandb-checkpoint-upload",
+        project="pipeline-tests",
+        base_model="test-model",
+        base_path=str(tmp_path),
+    )
+    backend = LocalBackend(path=str(tmp_path))
+
+    async def fake_train_model(
+        _model: TrainableModel,
+        _groups: list[TrajectoryGroup],
+        _config: Any,
+        _dev_config: dict[str, Any],
+        _verbose: bool = False,
+    ):
+        yield {}
+
+    checkpoint_path = get_step_checkpoint_dir(
+        get_model_dir(model=model, art_path=str(tmp_path)), 1
+    )
+    Path(checkpoint_path).mkdir(parents=True)
+    backend._train_model = fake_train_model  # type: ignore[method-assign]
+    backend._get_step = AsyncMock(return_value=1)  # type: ignore[method-assign]
+    backend.persist_checkpoint = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+    with patch.object(model, "_get_wandb_run", return_value=None):
+        result = await backend.train(model, [_make_group([1.0])])
+
+    assert result.checkpoint_path == checkpoint_path
+    backend.persist_checkpoint.assert_awaited_once_with(  # type: ignore[attr-defined]
+        model=model,
+        step=1,
+        checkpoint_path=checkpoint_path,
+        force=False,
+        wait=False,
+        verbose=False,
+    )
 
 
 @pytest.mark.asyncio
